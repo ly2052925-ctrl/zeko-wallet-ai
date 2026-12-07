@@ -1,11 +1,12 @@
 import csv
+from datetime import date, datetime
+from http import cookies
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import os
-import re
 import sqlite3
-from datetime import date, datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
+import uuid
 
 DB_PATH = "zeko_wallet.db"
 MIN_INCOME = 1000.0
@@ -17,6 +18,7 @@ def get_conn():
     conn.execute("""
     CREATE TABLE IF NOT EXISTS transactions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL DEFAULT 'default',
         tx_type TEXT NOT NULL,
         amount REAL NOT NULL,
         category TEXT NOT NULL,
@@ -26,9 +28,9 @@ def get_conn():
     )
     """)
     conn.execute("""
-    CREATE TABLE IF NOT EXISTS settings (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        monthly_income REAL NOT NULL,
+    CREATE TABLE IF NOT EXISTS user_settings (
+        session_id TEXT PRIMARY KEY,
+        monthly_income REAL NOT NULL DEFAULT 3000.0,
         expense_alert_limit REAL NOT NULL DEFAULT 1500.0,
         daily_alert_limit REAL NOT NULL DEFAULT 200.0
     )
@@ -36,27 +38,38 @@ def get_conn():
     conn.execute("""
     CREATE TABLE IF NOT EXISTS internal_alerts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL DEFAULT 'default',
         alert_kind TEXT NOT NULL,
         message TEXT NOT NULL,
         created_at TEXT NOT NULL
     )
     """)
-    cols = [c[1] for c in conn.execute("PRAGMA table_info(settings)").fetchall()]
-    if "expense_alert_limit" not in cols:
-        conn.execute("ALTER TABLE settings ADD COLUMN expense_alert_limit REAL NOT NULL DEFAULT 1500.0")
-    if "daily_alert_limit" not in cols:
-        conn.execute("ALTER TABLE settings ADD COLUMN daily_alert_limit REAL NOT NULL DEFAULT 200.0")
-    conn.execute("""
-    INSERT OR IGNORE INTO settings (id, monthly_income, expense_alert_limit, daily_alert_limit)
-    VALUES (1, 3000.0, 1500.0, 200.0)
-    """)
+    tx_cols = [c[1] for c in conn.execute("PRAGMA table_info(transactions)").fetchall()]
+    if "session_id" not in tx_cols:
+        conn.execute("ALTER TABLE transactions ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'")
+    al_cols = [c[1] for c in conn.execute("PRAGMA table_info(internal_alerts)").fetchall()]
+    if "session_id" not in al_cols:
+        conn.execute("ALTER TABLE internal_alerts ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'")
     conn.commit()
     return conn
 
 
-def get_settings(conn):
+def ensure_session(conn, sid: str):
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO user_settings (session_id, monthly_income, expense_alert_limit, daily_alert_limit)
+        VALUES (?, 3000.0, 1500.0, 200.0)
+        """,
+        (sid,),
+    )
+    conn.commit()
+
+
+def get_settings(conn, sid: str):
+    ensure_session(conn, sid)
     row = conn.execute(
-        "SELECT monthly_income, expense_alert_limit, daily_alert_limit FROM settings WHERE id = 1"
+        "SELECT monthly_income, expense_alert_limit, daily_alert_limit FROM user_settings WHERE session_id = ?",
+        (sid,),
     ).fetchone()
     inc = float(row[0]) if row else 3000.0
     m_limit = float(row[1]) if row and row[1] is not None else 1500.0
@@ -64,15 +77,16 @@ def get_settings(conn):
     return min(max(inc, MIN_INCOME), MAX_INCOME), max(m_limit, 0.0), max(d_limit, 0.0)
 
 
-def record_internal_alert(conn, alert_kind: str, message: str):
+def record_internal_alert(conn, sid: str, alert_kind: str, message: str):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     last = conn.execute(
-        "SELECT message FROM internal_alerts ORDER BY id DESC LIMIT 1"
+        "SELECT message FROM internal_alerts WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+        (sid,),
     ).fetchone()
     if not last or last[0] != message:
         conn.execute(
-            "INSERT INTO internal_alerts (alert_kind, message, created_at) VALUES (?, ?, ?)",
-            (alert_kind, message, now_str),
+            "INSERT INTO internal_alerts (session_id, alert_kind, message, created_at) VALUES (?, ?, ?, ?)",
+            (sid, alert_kind, message, now_str),
         )
         conn.commit()
 
@@ -157,14 +171,16 @@ def build_csv(rows, monthly_income: float, m_limit: float, d_limit: float) -> st
     return buf.getvalue()
 
 
-def render_page(question="", filter_type="الكل", search_q="", notice="", error=""):
+def render_page(sid: str, question="", filter_type="الكل", search_q="", notice="", error=""):
     conn = get_conn()
-    inc, m_limit, d_limit = get_settings(conn)
+    inc, m_limit, d_limit = get_settings(conn, sid)
     all_rows = conn.execute(
-        "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions ORDER BY id DESC"
+        "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE session_id = ? ORDER BY id DESC",
+        (sid,),
     ).fetchall()
     alert_rows = conn.execute(
-        "SELECT id, alert_kind, message, created_at FROM internal_alerts ORDER BY id DESC LIMIT 15"
+        "SELECT id, alert_kind, message, created_at FROM internal_alerts WHERE session_id = ? ORDER BY id DESC LIMIT 15",
+        (sid,),
     ).fetchall()
     conn.close()
 
@@ -179,16 +195,16 @@ def render_page(question="", filter_type="الكل", search_q="", notice="", err
         _, t, a, c, p, n, d = r
         if filter_type != "الكل" and t != filter_type:
             continue
-        blob = f"{t} {c} {p} {n or ""} {d}".lower()
+        blob = f"{t} {c} {p} {n or ''} {d}".lower()
         if search_q.strip() and search_q.strip().lower() not in blob:
             continue
         filtered_rows.append(r)
 
     tips_html = "".join(f"<li>{t}</li>" for t in ai_insights(all_rows, inc, m_limit, d_limit))
     ans = ai_answer(question, all_rows, inc, m_limit, d_limit)
-    ans_html = f"<div class=\"ans\">{ans}</div>" if ans else ""
-    notice_html = f"<div class=\"notice\">{notice}</div>" if notice else ""
-    error_html = f"<div class=\"err\">{error}</div>" if error else ""
+    ans_html = f'<div class="ans">{ans}</div>' if ans else ""
+    notice_html = f'<div class="notice">{notice}</div>' if notice else ""
+    error_html = f'<div class="err">{error}</div>' if error else ""
 
     daily_exceeded = d_limit > 0 and today_outflow > d_limit
     monthly_exceeded = m_limit > 0 and outflow > m_limit
@@ -202,15 +218,15 @@ def render_page(question="", filter_type="الكل", search_q="", notice="", err
         alerts_lines.append(
             f"<div><b>تنبيه داخلي — ارتفاع المصروفات:</b> إجمالي الصرف <b>{outflow:,.2f}</b> تجاوز الحد الشهري (<b>{m_limit:,.2f}</b>).</div>"
         )
-    over_alert_html = f"<div class=\"err\">{''.join(alerts_lines)}</div>" if alerts_lines else ""
+    over_alert_html = f'<div class="err">{"".join(alerts_lines)}</div>' if alerts_lines else ""
 
     if alert_rows:
         alerts_log_html = "".join(
-            f"<div class=\"alert-row\"><div><b>{kind}</b> — {msg}</div><small class=\"muted\">{dt}</small></div>"
+            f'<div class="alert-row"><div><b>{kind}</b> — {msg}</div><small class="muted">{dt}</small></div>'
             for _, kind, msg, dt in alert_rows
         )
     else:
-        alerts_log_html = "<p class=\"muted\">لا توجد تنبيهات مسجلة داخل المشروع حالياً.</p>"
+        alerts_log_html = '<p class="muted">لا توجد تنبيهات مسجلة داخل المشروع حالياً.</p>'
 
     rows_html = ""
     for r in filtered_rows:
@@ -218,22 +234,22 @@ def render_page(question="", filter_type="الكل", search_q="", notice="", err
         badge_cls = "b-buy" if t == "شراء" else ("b-out" if t == "تحويل صادر" else "b-in")
         rows_html += f"""
         <tr>
-            <td><span class=\"badge {badge_cls}\">{t}</span></td>
+            <td><span class="badge {badge_cls}">{t}</span></td>
             <td><b>{a:,.2f}</b></td>
             <td>{c}</td>
             <td>{p}</td>
             <td>{n or "-"}</td>
             <td>{d}</td>
-            <td class=\"no-print\">
-                <form method=\"POST\" action=\"/delete\" style=\"margin:0\">
-                    <input type=\"hidden\" name=\"id\" value=\"{tid}\"/>
-                    <button type=\"submit\" class=\"del\">حذف</button>
+            <td class="no-print">
+                <form method="POST" action="/delete" style="margin:0">
+                    <input type="hidden" name="id" value="{tid}"/>
+                    <button type="submit" class="del">حذف</button>
                 </form>
             </td>
         </tr>
         """
     if not rows_html:
-        rows_html = "<tr><td colspan=\"7\" class=\"muted\" style=\"text-align:center;padding:18px\">لا توجد عمليات مطابقة.</td></tr>"
+        rows_html = '<tr><td colspan="7" class="muted" style="text-align:center;padding:18px">لا توجد عمليات مطابقة.</td></tr>'
 
     return f"""<!doctype html>
 <html lang="ar" dir="rtl">
@@ -304,9 +320,12 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
   <div class="top">
     <div class="brand">
       <h1>ZEKO WALLET AI</h1>
-      <p>إدارة الدخل الشهري والحد اليومي والمشتريات والتحويلات مع تنبيهات داخلية فورية</p>
+      <p>جلسة مستقلة لكل مستخدم — كل زائر يبدأ من جديد وتُحفظ بياناته لوحده</p>
     </div>
     <div class="actions no-print">
+      <form method="POST" action="/reset-session" style="margin:0">
+        <button type="submit" class="btn btn-warn">بدء من جديد</button>
+      </form>
       <button type="button" class="btn" onclick="window.print()">طباعة التقرير</button>
       <a class="btn btn-sec" href="/export.csv">تصدير CSV</a>
     </div>
@@ -457,18 +476,37 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
 
 
 class Handler(BaseHTTPRequestHandler):
+    def get_or_create_sid(self):
+        raw_cookie = self.headers.get("Cookie", "")
+        jar = cookies.SimpleCookie()
+        if raw_cookie:
+            try:
+                jar.load(raw_cookie)
+            except cookies.CookieError:
+                pass
+        if "zeko_sid" in jar and jar["zeko_sid"].value:
+            return jar["zeko_sid"].value, False
+        return uuid.uuid4().hex, True
+
+    def make_cookie_header(self, sid: str):
+        return f"zeko_sid={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000"
+
     def do_GET(self):
+        sid, is_new = self.get_or_create_sid()
         path_only = self.path.split("?", 1)[0]
         qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
         if path_only == "/export.csv":
             conn = get_conn()
-            inc, m_limit, d_limit = get_settings(conn)
+            inc, m_limit, d_limit = get_settings(conn, sid)
             rows = conn.execute(
-                "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions ORDER BY id DESC"
+                "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE session_id = ? ORDER BY id DESC",
+                (sid,),
             ).fetchall()
             conn.close()
             csv_bytes = ("\ufeff" + build_csv(rows, inc, m_limit, d_limit)).encode("utf-8")
             self.send_response(200)
+            if is_new:
+                self.send_header("Set-Cookie", self.make_cookie_header(sid))
             self.send_header("Content-Type", "text/csv; charset=utf-8")
             self.send_header("Content-Disposition", "attachment; filename=zeko_wallet_report.csv")
             self.send_header("Content-Length", str(len(csv_bytes)))
@@ -476,6 +514,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(csv_bytes)
             return
         html = render_page(
+            sid,
             qs.get("q", [""])[0],
             qs.get("type", ["الكل"])[0],
             qs.get("s", [""])[0],
@@ -483,17 +522,32 @@ class Handler(BaseHTTPRequestHandler):
             qs.get("error", [""])[0],
         ).encode("utf-8")
         self.send_response(200)
+        if is_new:
+            self.send_header("Set-Cookie", self.make_cookie_header(sid))
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(html)))
         self.end_headers()
         self.wfile.write(html)
 
     def do_POST(self):
+        sid, _ = self.get_or_create_sid()
         length = int(self.headers.get("Content-Length", 0))
         data = parse_qs(self.rfile.read(length).decode("utf-8"))
         conn = get_conn()
+        ensure_session(conn, sid)
         redirect_url = "/"
-        if self.path == "/settings":
+        set_cookie_sid = sid
+
+        if self.path == "/reset-session":
+            conn.execute("DELETE FROM transactions WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM internal_alerts WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM user_settings WHERE session_id = ?", (sid,))
+            conn.commit()
+            new_sid = uuid.uuid4().hex
+            ensure_session(conn, new_sid)
+            set_cookie_sid = new_sid
+            redirect_url = "/?notice=" + quote("تم البدء من جديد بجلسة مستقلة")
+        elif self.path == "/settings":
             try:
                 inc_val = float(data.get("monthly_income", [""])[0].strip())
                 d_val = float(data.get("daily_alert_limit", ["200"])[0].strip())
@@ -501,18 +555,18 @@ class Handler(BaseHTTPRequestHandler):
                 if MIN_INCOME <= inc_val <= MAX_INCOME and d_val >= 0 and m_val >= 0:
                     conn.execute(
                         """
-                        UPDATE settings
+                        UPDATE user_settings
                         SET monthly_income = ?, daily_alert_limit = ?, expense_alert_limit = ?
-                        WHERE id = 1
+                        WHERE session_id = ?
                         """,
-                        (inc_val, d_val, m_val),
+                        (inc_val, d_val, m_val, sid),
                     )
                     conn.commit()
-                    redirect_url = "/?notice=%D8%AA%D9%85+%D8%AD%D9%81%D8%B8+%D8%A7%D9%84%D8%A5%D8%B9%D8%AF%D8%A7%D8%AF%D8%A7%D8%AA"
+                    redirect_url = "/?notice=" + quote("تم حفظ الإعدادات")
                 else:
-                    redirect_url = "/?error=%D8%AA%D8%A3%D9%83%D8%AF+%D9%85%D9%86+%D9%82%D9%8A%D9%85+%D8%A7%D9%84%D8%AF%D8%AE%D9%84+%D9%88%D8%A7%D9%84%D8%AD%D8%AF%D9%88%D8%AF"
+                    redirect_url = "/?error=" + quote("تأكد من قيم الدخل والحدود")
             except ValueError:
-                redirect_url = "/?error=%D9%82%D9%8A%D9%85+%D8%BA%D9%8A%D8%B1+%D8%B5%D8%A7%D9%84%D8%AD%D8%A9"
+                redirect_url = "/?error=" + quote("قيم غير صالحة")
         elif self.path == "/add":
             tx_type = data.get("tx_type", ["شراء"])[0]
             try:
@@ -526,49 +580,56 @@ class Handler(BaseHTTPRequestHandler):
             tx_date = data.get("tx_date", [str(date.today())])[0]
             if amount > 0:
                 conn.execute(
-                    "INSERT INTO transactions (tx_type, amount, category, party, note, tx_date) VALUES (?, ?, ?, ?, ?, ?)",
-                    (tx_type, amount, category, party, note, tx_date),
+                    "INSERT INTO transactions (session_id, tx_type, amount, category, party, note, tx_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (sid, tx_type, amount, category, party, note, tx_date),
                 )
                 conn.commit()
-                inc_val, m_val, d_val = get_settings(conn)
-                rows = conn.execute("SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions").fetchall()
+                inc_val, m_val, d_val = get_settings(conn, sid)
+                rows = conn.execute(
+                    "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE session_id = ?",
+                    (sid,),
+                ).fetchall()
                 _, _, _, _, outflow, today_outflow, _, remaining, _ = calc_totals(rows, inc_val)
                 if tx_type in ("شراء", "تحويل صادر"):
                     if d_val > 0 and today_outflow > d_val:
                         record_internal_alert(
                             conn,
+                            sid,
                             "حد يومي",
                             f"صرف اليوم ({today_outflow:,.2f}) تجاوز الحد اليومي ({d_val:,.2f})؛ المتبقي {remaining:,.2f}.",
                         )
                     if m_val > 0 and outflow > m_val:
                         record_internal_alert(
                             conn,
+                            sid,
                             "حد شهري",
                             f"إجمالي المصروفات ({outflow:,.2f}) تجاوز الحد الشهري ({m_val:,.2f}).",
                         )
-                redirect_url = "/?notice=%D8%AA%D9%85%D8%AA+%D8%A5%D8%B6%D8%A7%D9%81%D8%A9+%D8%A7%D9%84%D8%B9%D9%85%D9%84%D9%8A%D8%A9"
+                redirect_url = "/?notice=" + quote("تمت إضافة العملية")
         elif self.path == "/delete":
             tid = data.get("id", [""])[0]
             if tid.isdigit():
-                conn.execute("DELETE FROM transactions WHERE id = ?", (int(tid),))
+                conn.execute("DELETE FROM transactions WHERE id = ? AND session_id = ?", (int(tid), sid))
                 conn.commit()
-                redirect_url = "/?notice=%D8%AA%D9%85+%D8%AD%D8%B0%D9%81+%D8%A7%D9%84%D8%B9%D9%85%D9%84%D9%8A%D8%A9"
+                redirect_url = "/?notice=" + quote("تم حذف العملية")
         elif self.path == "/clear-day":
             today_str = str(date.today())
-            conn.execute("DELETE FROM transactions WHERE tx_date = ?", (today_str,))
+            conn.execute("DELETE FROM transactions WHERE tx_date = ? AND session_id = ?", (today_str, sid))
             conn.commit()
-            redirect_url = "/?notice=%D8%AA%D9%85+%D9%85%D8%B3%D8%AD+%D8%B9%D9%85%D9%84%D9%8A%D8%A7%D8%AA+%D8%A7%D9%84%D9%8A%D9%88%D9%85"
+            redirect_url = "/?notice=" + quote("تم مسح عمليات اليوم")
         elif self.path == "/clear-month":
             month_prefix = f"{str(date.today())[:7]}%"
-            conn.execute("DELETE FROM transactions WHERE tx_date LIKE ?", (month_prefix,))
+            conn.execute("DELETE FROM transactions WHERE tx_date LIKE ? AND session_id = ?", (month_prefix, sid))
             conn.commit()
-            redirect_url = "/?notice=%D8%AA%D9%85+%D9%85%D8%B3%D8%AD+%D8%B9%D9%85%D9%84%D9%8A%D8%A7%D8%AA+%D8%A7%D9%84%D8%B4%D9%87%D8%B1"
+            redirect_url = "/?notice=" + quote("تم مسح عمليات الشهر")
         elif self.path == "/clear-alerts":
-            conn.execute("DELETE FROM internal_alerts")
+            conn.execute("DELETE FROM internal_alerts WHERE session_id = ?", (sid,))
             conn.commit()
-            redirect_url = "/?notice=%D8%AA%D9%85+%D9%85%D8%B3%D8%AD+%D8%B3%D8%AC%D9%84+%D8%A7%D9%84%D8%AA%D9%86%D8%A8%D9%8A%D9%87%D8%A7%D8%AA"
+            redirect_url = "/?notice=" + quote("تم مسح سجل التنبيهات")
+
         conn.close()
         self.send_response(303)
+        self.send_header("Set-Cookie", self.make_cookie_header(set_cookie_sid))
         self.send_header("Location", redirect_url)
         self.end_headers()
 
