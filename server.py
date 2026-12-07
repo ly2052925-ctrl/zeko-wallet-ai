@@ -256,6 +256,8 @@ def render_page(sid: str, question="", filter_type="الكل", search_q="", noti
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="theme-color" content="#0b1120"/>
+<link rel="manifest" href="/manifest.json"/>
 <title>ZEKO WALLET AI</title>
 <style>
 :root{{--bg:#0b1120;--panel:#111827;--line:#334155;--text:#f8fafc;--muted:#94a3b8;--accent:#38bdf8;--btn:#0284c7}}
@@ -493,10 +495,31 @@ class Handler(BaseHTTPRequestHandler):
         return f"zeko_sid={sid}; Path=/; HttpOnly; SameSite=Lax"
 
     def do_GET(self):
+        sid, is_new = self.get_or_create_sid(force_new=(self.path.split("?", 1)[0] == "/" and "?" not in self.path))
         path_only = self.path.split("?", 1)[0]
         qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
-        is_fresh_entry = (path_only == "/" and not qs)
-        sid, is_new = self.get_or_create_sid(force_new=is_fresh_entry)
+
+        if path_only == "/manifest.json":
+            svg_icon = (
+                "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'>"
+                "<rect width='192' height='192' rx='36' fill='#0b1120'/>"
+                "<text x='96' y='118' font-size='76' text-anchor='middle' fill='#38bdf8' font-family='sans-serif' font-weight='bold'>ZW</text>"
+                "</svg>"
+            )
+            icon_uri = "data:image/svg+xml;charset=utf-8," + quote(svg_icon)
+            manifest_json = (
+                '{"name":"ZEKO WALLET AI","short_name":"ZEKO WALLET","start_url":"/",'
+                '"scope":"/","display":"standalone","background_color":"#0b1120",'
+                f'"theme_color":"#0b1120","icons":[{{"src":"{icon_uri}","sizes":"192x192 512x512","type":"image/svg+xml"}}]}}'
+            ).encode("utf-8")
+            self.send_response(200)
+            if is_new:
+                self.send_header("Set-Cookie", self.make_cookie_header(sid))
+            self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+            self.send_header("Content-Length", str(len(manifest_json)))
+            self.end_headers()
+            self.wfile.write(manifest_json)
+            return
 
         if path_only == "/export.csv":
             conn = get_conn()
