@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, quote
 import uuid
 
 DB_PATH = "zeko_wallet.db"
-MIN_INCOME = 1000.0
+MIN_INCOME = 0.0
 MAX_INCOME = 100000.0
 
 
@@ -30,9 +30,9 @@ def get_conn():
     conn.execute("""
     CREATE TABLE IF NOT EXISTS user_settings (
         session_id TEXT PRIMARY KEY,
-        monthly_income REAL NOT NULL DEFAULT 3000.0,
-        expense_alert_limit REAL NOT NULL DEFAULT 1500.0,
-        daily_alert_limit REAL NOT NULL DEFAULT 200.0
+        monthly_income REAL NOT NULL DEFAULT 0.0,
+        expense_alert_limit REAL NOT NULL DEFAULT 0.0,
+        daily_alert_limit REAL NOT NULL DEFAULT 0.0
     )
     """)
     conn.execute("""
@@ -58,7 +58,7 @@ def ensure_session(conn, sid: str):
     conn.execute(
         """
         INSERT OR IGNORE INTO user_settings (session_id, monthly_income, expense_alert_limit, daily_alert_limit)
-        VALUES (?, 3000.0, 1500.0, 200.0)
+        VALUES (?, 0.0, 0.0, 0.0)
         """,
         (sid,),
     )
@@ -71,9 +71,9 @@ def get_settings(conn, sid: str):
         "SELECT monthly_income, expense_alert_limit, daily_alert_limit FROM user_settings WHERE session_id = ?",
         (sid,),
     ).fetchone()
-    inc = float(row[0]) if row else 3000.0
-    m_limit = float(row[1]) if row and row[1] is not None else 1500.0
-    d_limit = float(row[2]) if row and row[2] is not None else 200.0
+    inc = float(row[0]) if row and row[0] is not None else 0.0
+    m_limit = float(row[1]) if row and row[1] is not None else 0.0
+    d_limit = float(row[2]) if row and row[2] is not None else 0.0
     return min(max(inc, MIN_INCOME), MAX_INCOME), max(m_limit, 0.0), max(d_limit, 0.0)
 
 
@@ -118,7 +118,7 @@ def calc_totals(rows, monthly_income: float):
     outflow = purchases + out_t
     total_income = monthly_income + in_t
     remaining = total_income - outflow
-    spent_pct = (outflow / monthly_income * 100.0) if monthly_income > 0 else 0.0
+    spent_pct = (outflow / total_income * 100.0) if total_income > 0 else 0.0
     return monthly_income, purchases, out_t, in_t, outflow, today_outflow, total_income, remaining, spent_pct
 
 
@@ -127,11 +127,11 @@ def ai_insights(rows, monthly_income: float, m_limit: float, d_limit: float):
     if d_limit > today_outflow:
         tips = [f"الحد اليومي ({d_limit:,.2f}) أعلى من صرف اليوم ({today_outflow:,.2f}) بفارق {d_limit - today_outflow:,.2f}."]
     else:
-        tips = [f"صرف اليوم ({today_outflow:,.2f}) تجاوز الحد اليومي ({d_limit:,.2f}) بفارق {today_outflow - d_limit:,.2f}."]
+        tips = [f"صرف اليوم ({today_outflow:,.2f}) أعلى أو مساوٍ للحد اليومي ({d_limit:,.2f}) بفارق {today_outflow - d_limit:,.2f}."]
     if m_limit > 0 and outflow > m_limit:
         tips.append(f"تنبيه داخلي: إجمالي الصرف {outflow:,.2f} تجاوز الحد الشهري {m_limit:,.2f}.")
     if remaining < 0:
-        tips.append(f"تنبيه عاجل: تجاوزت دخلك الشهري والواردات بمقدار {abs(remaining):,.2f}.")
+        tips.append(f"تنبيه عاجل: المصروفات تجاوزت المتاح بمقدار {abs(remaining):,.2f}.")
     else:
         tips.append(f"المتبقي الحالي في المحفظة: {remaining:,.2f} من أصل {total_income:,.2f}.")
     cats = {}
@@ -320,11 +320,11 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
   <div class="top">
     <div class="brand">
       <h1>ZEKO WALLET AI</h1>
-      <p>جلسة مستقلة لكل مستخدم — كل زائر يبدأ من جديد وتُحفظ بياناته لوحده</p>
+      <p>يبدأ كل دخول جديد من الصفر (0.00) مع عزل كامل لبيانات كل مستخدم</p>
     </div>
     <div class="actions no-print">
       <form method="POST" action="/reset-session" style="margin:0">
-        <button type="submit" class="btn btn-warn">بدء من جديد</button>
+        <button type="submit" class="btn btn-warn">بدء من جديد (0.00)</button>
       </form>
       <button type="button" class="btn" onclick="window.print()">طباعة التقرير</button>
       <a class="btn btn-sec" href="/export.csv">تصدير CSV</a>
@@ -351,8 +351,8 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
     <form method="POST" action="/settings">
       <div class="row-3">
         <div>
-          <label>الدخل الشهري (1,000 إلى 100,000)</label>
-          <input type="number" step="0.01" min="1000" max="100000" name="monthly_income" value="{inc:.2f}" required/>
+          <label>الدخل الشهري (0 إلى 100,000)</label>
+          <input type="number" step="0.01" min="0" max="100000" name="monthly_income" value="{inc:.2f}" required/>
         </div>
         <div>
           <label>الحد اليومي للمصروفات</label>
@@ -476,25 +476,28 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
 
 
 class Handler(BaseHTTPRequestHandler):
-    def get_or_create_sid(self):
-        raw_cookie = self.headers.get("Cookie", "")
-        jar = cookies.SimpleCookie()
-        if raw_cookie:
-            try:
-                jar.load(raw_cookie)
-            except cookies.CookieError:
-                pass
-        if "zeko_sid" in jar and jar["zeko_sid"].value:
-            return jar["zeko_sid"].value, False
+    def get_or_create_sid(self, force_new=False):
+        if not force_new:
+            raw_cookie = self.headers.get("Cookie", "")
+            jar = cookies.SimpleCookie()
+            if raw_cookie:
+                try:
+                    jar.load(raw_cookie)
+                except cookies.CookieError:
+                    pass
+            if "zeko_sid" in jar and jar["zeko_sid"].value:
+                return jar["zeko_sid"].value, False
         return uuid.uuid4().hex, True
 
     def make_cookie_header(self, sid: str):
-        return f"zeko_sid={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000"
+        return f"zeko_sid={sid}; Path=/; HttpOnly; SameSite=Lax"
 
     def do_GET(self):
-        sid, is_new = self.get_or_create_sid()
         path_only = self.path.split("?", 1)[0]
         qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+        is_fresh_entry = (path_only == "/" and not qs)
+        sid, is_new = self.get_or_create_sid(force_new=is_fresh_entry)
+
         if path_only == "/export.csv":
             conn = get_conn()
             inc, m_limit, d_limit = get_settings(conn, sid)
@@ -513,6 +516,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(csv_bytes)
             return
+
         html = render_page(
             sid,
             qs.get("q", [""])[0],
@@ -530,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(html)
 
     def do_POST(self):
-        sid, _ = self.get_or_create_sid()
+        sid, _ = self.get_or_create_sid(force_new=False)
         length = int(self.headers.get("Content-Length", 0))
         data = parse_qs(self.rfile.read(length).decode("utf-8"))
         conn = get_conn()
@@ -546,12 +550,12 @@ class Handler(BaseHTTPRequestHandler):
             new_sid = uuid.uuid4().hex
             ensure_session(conn, new_sid)
             set_cookie_sid = new_sid
-            redirect_url = "/?notice=" + quote("تم البدء من جديد بجلسة مستقلة")
+            redirect_url = "/?notice=" + quote("تم التصفير والبدء من جديد (0.00)")
         elif self.path == "/settings":
             try:
-                inc_val = float(data.get("monthly_income", [""])[0].strip())
-                d_val = float(data.get("daily_alert_limit", ["200"])[0].strip())
-                m_val = float(data.get("expense_alert_limit", ["1500"])[0].strip())
+                inc_val = float(data.get("monthly_income", ["0"])[0].strip())
+                d_val = float(data.get("daily_alert_limit", ["0"])[0].strip())
+                m_val = float(data.get("expense_alert_limit", ["0"])[0].strip())
                 if MIN_INCOME <= inc_val <= MAX_INCOME and d_val >= 0 and m_val >= 0:
                     conn.execute(
                         """
