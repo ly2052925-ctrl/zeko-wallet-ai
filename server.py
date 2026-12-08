@@ -1,5 +1,6 @@
 import csv
 from datetime import date, datetime
+import hashlib
 from http import cookies
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
@@ -16,9 +17,23 @@ MAX_INCOME = 100000.0
 def get_conn():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        owner_id TEXT PRIMARY KEY,
+        email TEXT,
+        created_at TEXT NOT NULL
+    )
+    """)
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS sessions (
+        sid TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """)
+    conn.execute("""
     CREATE TABLE IF NOT EXISTS transactions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT NOT NULL DEFAULT 'default',
+        owner_id TEXT NOT NULL DEFAULT 'guest:default',
         tx_type TEXT NOT NULL,
         amount REAL NOT NULL,
         category TEXT NOT NULL,
@@ -29,7 +44,7 @@ def get_conn():
     """)
     conn.execute("""
     CREATE TABLE IF NOT EXISTS user_settings (
-        session_id TEXT PRIMARY KEY,
+        owner_id TEXT PRIMARY KEY,
         monthly_income REAL NOT NULL DEFAULT 0.0,
         expense_alert_limit REAL NOT NULL DEFAULT 0.0,
         daily_alert_limit REAL NOT NULL DEFAULT 0.0
@@ -38,38 +53,87 @@ def get_conn():
     conn.execute("""
     CREATE TABLE IF NOT EXISTS internal_alerts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT NOT NULL DEFAULT 'default',
+        owner_id TEXT NOT NULL DEFAULT 'guest:default',
         alert_kind TEXT NOT NULL,
         message TEXT NOT NULL,
         created_at TEXT NOT NULL
     )
     """)
     tx_cols = [c[1] for c in conn.execute("PRAGMA table_info(transactions)").fetchall()]
-    if "session_id" not in tx_cols:
-        conn.execute("ALTER TABLE transactions ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'")
+    if "owner_id" not in tx_cols:
+        conn.execute("ALTER TABLE transactions ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'guest:default'")
     al_cols = [c[1] for c in conn.execute("PRAGMA table_info(internal_alerts)").fetchall()]
-    if "session_id" not in al_cols:
-        conn.execute("ALTER TABLE internal_alerts ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'")
+    if "owner_id" not in al_cols:
+        conn.execute("ALTER TABLE internal_alerts ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'guest:default'")
     conn.commit()
     return conn
 
 
-def ensure_session(conn, sid: str):
+def normalize_email(raw_email: str) -> str:
+    cleaned = raw_email.strip().lower()
+    if "@" not in cleaned or "." not in cleaned.split("@")[-1] or len(cleaned) < 5:
+        return ""
+    return cleaned
+
+
+def email_to_owner_id(email_addr: str) -> str:
+    digest = hashlib.sha256(email_addr.encode("utf-8")).hexdigest()[:24]
+    return f"email:{digest}"
+
+
+def ensure_owner(conn, owner_id: str, email_addr: str = ""):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(
         """
-        INSERT OR IGNORE INTO user_settings (session_id, monthly_income, expense_alert_limit, daily_alert_limit)
+        INSERT OR IGNORE INTO users (owner_id, email, created_at)
+        VALUES (?, ?, ?)
+        """,
+        (owner_id, email_addr or None, now_str),
+    )
+    if email_addr:
+        conn.execute(
+            "UPDATE users SET email = ? WHERE owner_id = ?",
+            (email_addr, owner_id),
+        )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO user_settings (owner_id, monthly_income, expense_alert_limit, daily_alert_limit)
         VALUES (?, 0.0, 0.0, 0.0)
         """,
-        (sid,),
+        (owner_id,),
     )
     conn.commit()
 
 
-def get_settings(conn, sid: str):
-    ensure_session(conn, sid)
+def resolve_owner(conn, sid: str):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    row = conn.execute("SELECT owner_id FROM sessions WHERE sid = ?", (sid,)).fetchone()
+    if row and row[0]:
+        owner_id = row[0]
+        ensure_owner(conn, owner_id)
+        return owner_id
+    guest_owner_id = f"guest:{sid}"
+    ensure_owner(conn, guest_owner_id)
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (sid, owner_id, created_at) VALUES (?, ?, ?)",
+        (sid, guest_owner_id, now_str),
+    )
+    conn.commit()
+    return guest_owner_id
+
+
+def get_owner_label(conn, owner_id: str) -> str:
+    row = conn.execute("SELECT email FROM users WHERE owner_id = ?", (owner_id,)).fetchone()
+    if row and row[0]:
+        return f"حساب: {row[0]}"
+    return "وضع زائر (مستقل)"
+
+
+def get_settings(conn, owner_id: str):
+    ensure_owner(conn, owner_id)
     row = conn.execute(
-        "SELECT monthly_income, expense_alert_limit, daily_alert_limit FROM user_settings WHERE session_id = ?",
-        (sid,),
+        "SELECT monthly_income, expense_alert_limit, daily_alert_limit FROM user_settings WHERE owner_id = ?",
+        (owner_id,),
     ).fetchone()
     inc = float(row[0]) if row and row[0] is not None else 0.0
     m_limit = float(row[1]) if row and row[1] is not None else 0.0
@@ -77,16 +141,16 @@ def get_settings(conn, sid: str):
     return min(max(inc, MIN_INCOME), MAX_INCOME), max(m_limit, 0.0), max(d_limit, 0.0)
 
 
-def record_internal_alert(conn, sid: str, alert_kind: str, message: str):
+def record_internal_alert(conn, owner_id: str, alert_kind: str, message: str):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     last = conn.execute(
-        "SELECT message FROM internal_alerts WHERE session_id = ? ORDER BY id DESC LIMIT 1",
-        (sid,),
+        "SELECT message FROM internal_alerts WHERE owner_id = ? ORDER BY id DESC LIMIT 1",
+        (owner_id,),
     ).fetchone()
     if not last or last[0] != message:
         conn.execute(
-            "INSERT INTO internal_alerts (session_id, alert_kind, message, created_at) VALUES (?, ?, ?, ?)",
-            (sid, alert_kind, message, now_str),
+            "INSERT INTO internal_alerts (owner_id, alert_kind, message, created_at) VALUES (?, ?, ?, ?)",
+            (owner_id, alert_kind, message, now_str),
         )
         conn.commit()
 
@@ -171,16 +235,16 @@ def build_csv(rows, monthly_income: float, m_limit: float, d_limit: float) -> st
     return buf.getvalue()
 
 
-def render_page(sid: str, question="", filter_type="الكل", search_q="", notice="", error=""):
+def render_page(owner_id: str, owner_label: str, question="", filter_type="الكل", search_q="", notice="", error=""):
     conn = get_conn()
-    inc, m_limit, d_limit = get_settings(conn, sid)
+    inc, m_limit, d_limit = get_settings(conn, owner_id)
     all_rows = conn.execute(
-        "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE session_id = ? ORDER BY id DESC",
-        (sid,),
+        "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE owner_id = ? ORDER BY id DESC",
+        (owner_id,),
     ).fetchall()
     alert_rows = conn.execute(
-        "SELECT id, alert_kind, message, created_at FROM internal_alerts WHERE session_id = ? ORDER BY id DESC LIMIT 15",
-        (sid,),
+        "SELECT id, alert_kind, message, created_at FROM internal_alerts WHERE owner_id = ? ORDER BY id DESC LIMIT 15",
+        (owner_id,),
     ).fetchall()
     conn.close()
 
@@ -267,6 +331,7 @@ body{{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:
 .top{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;background:linear-gradient(135deg,#0f172a,#172554);border:1px solid #1e3a8a;padding:18px 20px;border-radius:16px;margin-bottom:14px}}
 .brand h1{{margin:0;font-size:24px}}
 .brand p{{margin:4px 0 0;color:#cbd5e1;font-size:13px}}
+.user-chip{{display:inline-block;margin-top:8px;padding:4px 10px;border-radius:999px;background:#0f172a;border:1px solid #38bdf8;color:#7dd3fc;font-size:12px;font-weight:700}}
 .actions{{display:flex;flex-wrap:wrap;gap:8px}}
 .btn{{display:inline-block;text-decoration:none;background:var(--btn);color:#fff;padding:9px 14px;border-radius:10px;font-weight:700;font-size:13px;border:none;cursor:pointer}}
 .btn-sec{{background:#334155}}
@@ -317,14 +382,18 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
 <div class="wrap">
   <div class="print-header">
     <h2>تقرير محفظة ZEKO WALLET AI</h2>
-    <div>الدخل الشهري: {inc:,.2f} | الحد اليومي: {d_limit:,.2f} | صرف اليوم: {today_outflow:,.2f} | المتبقي: {remaining:,.2f} | التاريخ: {date.today()}</div>
+    <div>المستخدم: {owner_label} | الدخل الشهري: {inc:,.2f} | الحد اليومي: {d_limit:,.2f} | صرف اليوم: {today_outflow:,.2f} | المتبقي: {remaining:,.2f} | التاريخ: {date.today()}</div>
   </div>
   <div class="top">
     <div class="brand">
       <h1>ZEKO WALLET AI</h1>
-      <p>يبدأ كل دخول جديد من الصفر (0.00) مع عزل كامل لبيانات كل مستخدم</p>
+      <p>منصة متعددة المستخدمين: كل زائر يبدأ من جديد (0.00) وتُحفظ بياناته لوحده</p>
+      <span class="user-chip">{owner_label}</span>
     </div>
     <div class="actions no-print">
+      <form method="POST" action="/logout" style="margin:0">
+        <button type="submit" class="btn btn-sec">خروج / حساب جديد</button>
+      </form>
       <form method="POST" action="/reset-session" style="margin:0">
         <button type="submit" class="btn btn-warn">بدء من جديد (0.00)</button>
       </form>
@@ -335,6 +404,20 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
   {notice_html}
   {error_html}
   {over_alert_html}
+  <div class="panel no-print">
+    <h2>الدخول بالإيميل أو حفظ بياناتك تحت حسابك</h2>
+    <form method="POST" action="/login">
+      <div class="row-2">
+        <div>
+          <label>البريد الإلكتروني (للدخول أو ربط بياناتك الحالية به)</label>
+          <input type="email" name="email" placeholder="example@gmail.com" required/>
+        </div>
+        <div style="display:flex;align-items:flex-end">
+          <button type="submit" class="submit-btn">دخول / حفظ تحت الإيميل</button>
+        </div>
+      </div>
+    </form>
+  </div>
   <div class="grid">
     <div class="card"><div class="lbl">الدخل / الراتب الشهري</div><div class="val">{inc:,.2f}</div></div>
     <div class="card"><div class="lbl">المتبقي الحالي</div><div class="val">{remaining:,.2f}</div></div>
@@ -478,28 +561,32 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
 
 
 class Handler(BaseHTTPRequestHandler):
-    def get_or_create_sid(self, force_new=False):
-        if not force_new:
-            raw_cookie = self.headers.get("Cookie", "")
-            jar = cookies.SimpleCookie()
-            if raw_cookie:
-                try:
-                    jar.load(raw_cookie)
-                except cookies.CookieError:
-                    pass
-            if "zeko_sid" in jar and jar["zeko_sid"].value:
-                return jar["zeko_sid"].value, False
+    def get_or_create_sid(self):
+        raw_cookie = self.headers.get("Cookie", "")
+        jar = cookies.SimpleCookie()
+        if raw_cookie:
+            try:
+                jar.load(raw_cookie)
+            except cookies.CookieError:
+                pass
+        if "zeko_sid" in jar and jar["zeko_sid"].value:
+            return jar["zeko_sid"].value, False
         return uuid.uuid4().hex, True
 
     def make_cookie_header(self, sid: str):
-        return f"zeko_sid={sid}; Path=/; HttpOnly; SameSite=Lax"
+        return f"zeko_sid={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000"
 
     def do_GET(self):
-        sid, is_new = self.get_or_create_sid(force_new=(self.path.split("?", 1)[0] == "/" and "?" not in self.path))
+        sid, is_new = self.get_or_create_sid()
         path_only = self.path.split("?", 1)[0]
         qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
 
+        conn = get_conn()
+        owner_id = resolve_owner(conn, sid)
+        owner_label = get_owner_label(conn, owner_id)
+
         if path_only == "/manifest.json":
+            conn.close()
             svg_icon = (
                 "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'>"
                 "<rect width='192' height='192' rx='36' fill='#0b1120'/>"
@@ -522,11 +609,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path_only == "/export.csv":
-            conn = get_conn()
-            inc, m_limit, d_limit = get_settings(conn, sid)
+            inc, m_limit, d_limit = get_settings(conn, owner_id)
             rows = conn.execute(
-                "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE session_id = ? ORDER BY id DESC",
-                (sid,),
+                "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE owner_id = ? ORDER BY id DESC",
+                (owner_id,),
             ).fetchall()
             conn.close()
             csv_bytes = ("\ufeff" + build_csv(rows, inc, m_limit, d_limit)).encode("utf-8")
@@ -540,8 +626,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(csv_bytes)
             return
 
+        conn.close()
         html = render_page(
-            sid,
+            owner_id,
+            owner_label,
             qs.get("q", [""])[0],
             qs.get("type", ["الكل"])[0],
             qs.get("s", [""])[0],
@@ -557,23 +645,86 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(html)
 
     def do_POST(self):
-        sid, _ = self.get_or_create_sid(force_new=False)
+        sid, _ = self.get_or_create_sid()
         length = int(self.headers.get("Content-Length", 0))
         data = parse_qs(self.rfile.read(length).decode("utf-8"))
         conn = get_conn()
-        ensure_session(conn, sid)
+        owner_id = resolve_owner(conn, sid)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         redirect_url = "/"
         set_cookie_sid = sid
 
-        if self.path == "/reset-session":
-            conn.execute("DELETE FROM transactions WHERE session_id = ?", (sid,))
-            conn.execute("DELETE FROM internal_alerts WHERE session_id = ?", (sid,))
-            conn.execute("DELETE FROM user_settings WHERE session_id = ?", (sid,))
-            conn.commit()
+        if self.path == "/login":
+            raw_email = data.get("email", [""])[0]
+            email_addr = normalize_email(raw_email)
+            if not email_addr:
+                redirect_url = "/?error=" + quote("أدخل بريد إلكتروني صحيح")
+            else:
+                target_owner_id = email_to_owner_id(email_addr)
+                existing_user = conn.execute(
+                    "SELECT owner_id FROM users WHERE owner_id = ?", (target_owner_id,)
+                ).fetchone()
+                ensure_owner(conn, target_owner_id, email_addr)
+
+                # إذا كان المستخدم زائراً ولديه بيانات ولم يكن للإيميل سجل سابق، ننقل بياناته إلى حساب الإيميل
+                if not existing_user and owner_id.startswith("guest:"):
+                    conn.execute(
+                        "UPDATE transactions SET owner_id = ? WHERE owner_id = ?",
+                        (target_owner_id, owner_id),
+                    )
+                    conn.execute(
+                        "UPDATE internal_alerts SET owner_id = ? WHERE owner_id = ?",
+                        (target_owner_id, owner_id),
+                    )
+                    old_set = conn.execute(
+                        "SELECT monthly_income, expense_alert_limit, daily_alert_limit FROM user_settings WHERE owner_id = ?",
+                        (owner_id,),
+                    ).fetchone()
+                    if old_set:
+                        conn.execute(
+                            """
+                            UPDATE user_settings
+                            SET monthly_income = ?, expense_alert_limit = ?, daily_alert_limit = ?
+                            WHERE owner_id = ?
+                            """,
+                            (old_set[0], old_set[1], old_set[2], target_owner_id),
+                        )
+
+                new_sid = uuid.uuid4().hex
+                conn.execute(
+                    "INSERT OR REPLACE INTO sessions (sid, owner_id, created_at) VALUES (?, ?, ?)",
+                    (new_sid, target_owner_id, now_str),
+                )
+                conn.commit()
+                set_cookie_sid = new_sid
+                redirect_url = "/?notice=" + quote(f"تم الدخول بحساب {email_addr}")
+
+        elif self.path == "/logout":
             new_sid = uuid.uuid4().hex
-            ensure_session(conn, new_sid)
+            new_guest_id = f"guest:{new_sid}"
+            ensure_owner(conn, new_guest_id)
+            conn.execute(
+                "INSERT OR REPLACE INTO sessions (sid, owner_id, created_at) VALUES (?, ?, ?)",
+                (new_sid, new_guest_id, now_str),
+            )
+            conn.commit()
             set_cookie_sid = new_sid
+            redirect_url = "/?notice=" + quote("تم تسجيل الخروج وبدء جلسة جديدة (0.00)")
+
+        elif self.path == "/reset-session":
+            conn.execute("DELETE FROM transactions WHERE owner_id = ?", (owner_id,))
+            conn.execute("DELETE FROM internal_alerts WHERE owner_id = ?", (owner_id,))
+            conn.execute(
+                """
+                UPDATE user_settings
+                SET monthly_income = 0.0, expense_alert_limit = 0.0, daily_alert_limit = 0.0
+                WHERE owner_id = ?
+                """,
+                (owner_id,),
+            )
+            conn.commit()
             redirect_url = "/?notice=" + quote("تم التصفير والبدء من جديد (0.00)")
+
         elif self.path == "/settings":
             try:
                 inc_val = float(data.get("monthly_income", ["0"])[0].strip())
@@ -584,9 +735,9 @@ class Handler(BaseHTTPRequestHandler):
                         """
                         UPDATE user_settings
                         SET monthly_income = ?, daily_alert_limit = ?, expense_alert_limit = ?
-                        WHERE session_id = ?
+                        WHERE owner_id = ?
                         """,
-                        (inc_val, d_val, m_val, sid),
+                        (inc_val, d_val, m_val, owner_id),
                     )
                     conn.commit()
                     redirect_url = "/?notice=" + quote("تم حفظ الإعدادات")
@@ -594,6 +745,7 @@ class Handler(BaseHTTPRequestHandler):
                     redirect_url = "/?error=" + quote("تأكد من قيم الدخل والحدود")
             except ValueError:
                 redirect_url = "/?error=" + quote("قيم غير صالحة")
+
         elif self.path == "/add":
             tx_type = data.get("tx_type", ["شراء"])[0]
             try:
@@ -607,50 +759,54 @@ class Handler(BaseHTTPRequestHandler):
             tx_date = data.get("tx_date", [str(date.today())])[0]
             if amount > 0:
                 conn.execute(
-                    "INSERT INTO transactions (session_id, tx_type, amount, category, party, note, tx_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (sid, tx_type, amount, category, party, note, tx_date),
+                    "INSERT INTO transactions (owner_id, tx_type, amount, category, party, note, tx_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (owner_id, tx_type, amount, category, party, note, tx_date),
                 )
                 conn.commit()
-                inc_val, m_val, d_val = get_settings(conn, sid)
+                inc_val, m_val, d_val = get_settings(conn, owner_id)
                 rows = conn.execute(
-                    "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE session_id = ?",
-                    (sid,),
+                    "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE owner_id = ?",
+                    (owner_id,),
                 ).fetchall()
                 _, _, _, _, outflow, today_outflow, _, remaining, _ = calc_totals(rows, inc_val)
                 if tx_type in ("شراء", "تحويل صادر"):
                     if d_val > 0 and today_outflow > d_val:
                         record_internal_alert(
                             conn,
-                            sid,
+                            owner_id,
                             "حد يومي",
                             f"صرف اليوم ({today_outflow:,.2f}) تجاوز الحد اليومي ({d_val:,.2f})؛ المتبقي {remaining:,.2f}.",
                         )
                     if m_val > 0 and outflow > m_val:
                         record_internal_alert(
                             conn,
-                            sid,
+                            owner_id,
                             "حد شهري",
                             f"إجمالي المصروفات ({outflow:,.2f}) تجاوز الحد الشهري ({m_val:,.2f}).",
                         )
                 redirect_url = "/?notice=" + quote("تمت إضافة العملية")
+
         elif self.path == "/delete":
             tid = data.get("id", [""])[0]
             if tid.isdigit():
-                conn.execute("DELETE FROM transactions WHERE id = ? AND session_id = ?", (int(tid), sid))
+                conn.execute("DELETE FROM transactions WHERE id = ? AND owner_id = ?", (int(tid), owner_id))
                 conn.commit()
                 redirect_url = "/?notice=" + quote("تم حذف العملية")
+
         elif self.path == "/clear-day":
             today_str = str(date.today())
-            conn.execute("DELETE FROM transactions WHERE tx_date = ? AND session_id = ?", (today_str, sid))
+            conn.execute("DELETE FROM transactions WHERE tx_date = ? AND owner_id = ?", (today_str, owner_id))
             conn.commit()
             redirect_url = "/?notice=" + quote("تم مسح عمليات اليوم")
+
         elif self.path == "/clear-month":
             month_prefix = f"{str(date.today())[:7]}%"
-            conn.execute("DELETE FROM transactions WHERE tx_date LIKE ? AND session_id = ?", (month_prefix, sid))
+            conn.execute("DELETE FROM transactions WHERE tx_date LIKE ? AND owner_id = ?", (month_prefix, owner_id))
             conn.commit()
             redirect_url = "/?notice=" + quote("تم مسح عمليات الشهر")
+
         elif self.path == "/clear-alerts":
-            conn.execute("DELETE FROM internal_alerts WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM internal_alerts WHERE owner_id = ?", (owner_id,))
             conn.commit()
             redirect_url = "/?notice=" + quote("تم مسح سجل التنبيهات")
 
