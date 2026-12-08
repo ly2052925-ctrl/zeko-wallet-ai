@@ -13,6 +13,15 @@ DB_PATH = "zeko_wallet.db"
 MIN_INCOME = 0.0
 MAX_INCOME = 100000.0
 
+CATEGORIES_LIST = [
+    ("شراء", "طعام ومشروبات", "مطاعم، قهوة، بقالة، ومشتريات يومية"),
+    ("شراء", "مواصلات ووقود", "وقود، تنقلات، أوبر، وصيانة"),
+    ("شراء", "فواتير واشتراكات", "إنترنت، جوال، اشتراكات، وفواتير"),
+    ("شراء", "تسوق ومشتريات", "ملابس، متاجر، وأغراض متنوعة"),
+    ("تحويل صادر", "تحويلات مالية", "إرسال حوالات أو مبالغ لأشخاص"),
+    ("تحويل وارد", "إيداع / تحويل وارد", "استلام مبالغ أو إيداعات إضافية"),
+]
+
 
 def get_conn():
     conn = sqlite3.connect(DB_PATH)
@@ -27,6 +36,10 @@ def get_conn():
     CREATE TABLE IF NOT EXISTS sessions (
         sid TEXT PRIMARY KEY,
         owner_id TEXT NOT NULL,
+        logged_in INTEGER NOT NULL DEFAULT 0,
+        stage TEXT NOT NULL DEFAULT 'auth',
+        selected_tx_type TEXT NOT NULL DEFAULT 'شراء',
+        selected_category TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL
     )
     """)
@@ -59,12 +72,15 @@ def get_conn():
         created_at TEXT NOT NULL
     )
     """)
-    tx_cols = [c[1] for c in conn.execute("PRAGMA table_info(transactions)").fetchall()]
-    if "owner_id" not in tx_cols:
-        conn.execute("ALTER TABLE transactions ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'guest:default'")
-    al_cols = [c[1] for c in conn.execute("PRAGMA table_info(internal_alerts)").fetchall()]
-    if "owner_id" not in al_cols:
-        conn.execute("ALTER TABLE internal_alerts ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'guest:default'")
+    sess_cols = [c[1] for c in conn.execute("PRAGMA table_info(sessions)").fetchall()]
+    if "logged_in" not in sess_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN logged_in INTEGER NOT NULL DEFAULT 0")
+    if "stage" not in sess_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN stage TEXT NOT NULL DEFAULT 'auth'")
+    if "selected_tx_type" not in sess_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN selected_tx_type TEXT NOT NULL DEFAULT 'شراء'")
+    if "selected_category" not in sess_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN selected_category TEXT NOT NULL DEFAULT ''")
     conn.commit()
     return conn
 
@@ -91,10 +107,7 @@ def ensure_owner(conn, owner_id: str, email_addr: str = ""):
         (owner_id, email_addr or None, now_str),
     )
     if email_addr:
-        conn.execute(
-            "UPDATE users SET email = ? WHERE owner_id = ?",
-            (email_addr, owner_id),
-        )
+        conn.execute("UPDATE users SET email = ? WHERE owner_id = ?", (email_addr, owner_id))
     conn.execute(
         """
         INSERT OR IGNORE INTO user_settings (owner_id, monthly_income, expense_alert_limit, daily_alert_limit)
@@ -105,21 +118,39 @@ def ensure_owner(conn, owner_id: str, email_addr: str = ""):
     conn.commit()
 
 
-def resolve_owner(conn, sid: str):
+def get_session_state(conn, sid: str):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    row = conn.execute("SELECT owner_id FROM sessions WHERE sid = ?", (sid,)).fetchone()
-    if row and row[0]:
+    row = conn.execute(
+        "SELECT owner_id, logged_in, stage, selected_tx_type, selected_category FROM sessions WHERE sid = ?",
+        (sid,),
+    ).fetchone()
+    if row:
         owner_id = row[0]
         ensure_owner(conn, owner_id)
-        return owner_id
+        return {
+            "owner_id": owner_id,
+            "logged_in": bool(row[1]),
+            "stage": row[2] or "auth",
+            "selected_tx_type": row[3] or "شراء",
+            "selected_category": row[4] or "",
+        }
     guest_owner_id = f"guest:{sid}"
     ensure_owner(conn, guest_owner_id)
     conn.execute(
-        "INSERT OR REPLACE INTO sessions (sid, owner_id, created_at) VALUES (?, ?, ?)",
+        """
+        INSERT OR REPLACE INTO sessions (sid, owner_id, logged_in, stage, selected_tx_type, selected_category, created_at)
+        VALUES (?, ?, 0, 'auth', 'شراء', '', ?)
+        """,
         (sid, guest_owner_id, now_str),
     )
     conn.commit()
-    return guest_owner_id
+    return {
+        "owner_id": guest_owner_id,
+        "logged_in": False,
+        "stage": "auth",
+        "selected_tx_type": "شراء",
+        "selected_category": "",
+    }
 
 
 def get_owner_label(conn, owner_id: str) -> str:
@@ -235,7 +266,200 @@ def build_csv(rows, monthly_income: float, m_limit: float, d_limit: float) -> st
     return buf.getvalue()
 
 
-def render_page(owner_id: str, owner_label: str, question="", filter_type="الكل", search_q="", notice="", error=""):
+def base_styles():
+    return """
+:root{--bg:#0b1120;--panel:#111827;--line:#334155;--text:#f8fafc;--muted:#94a3b8;--accent:#38bdf8;--btn:#0284c7}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px;line-height:1.5}
+.wrap{max-width:860px;margin:auto}
+.top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;background:linear-gradient(135deg,#0f172a,#172554);border:1px solid #1e3a8a;padding:18px 20px;border-radius:16px;margin-bottom:14px}
+.brand h1{margin:0;font-size:24px}
+.brand p{margin:4px 0 0;color:#cbd5e1;font-size:13px}
+.user-chip{display:inline-block;margin-top:8px;padding:4px 10px;border-radius:999px;background:#0f172a;border:1px solid #38bdf8;color:#7dd3fc;font-size:12px;font-weight:700}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+.btn{display:inline-block;text-decoration:none;background:var(--btn);color:#fff;padding:9px 14px;border-radius:10px;font-weight:700;font-size:13px;border:none;cursor:pointer}
+.btn-sec{background:#334155}
+.btn-warn{background:#b45309}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:14px}
+.cat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-bottom:14px}
+.card{background:var(--panel);border:1px solid var(--line);padding:14px;border-radius:14px}
+.cat-card{background:var(--panel);border:1px solid var(--line);padding:16px;border-radius:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px}
+.cat-card h3{margin:4px 0;font-size:16px;color:#f8fafc}
+.cat-card p{margin:0;color:var(--muted);font-size:12px}
+.tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#7dd3fc}
+.card .lbl{color:var(--muted);font-size:12px}
+.card .val{font-size:20px;font-weight:800;margin-top:6px;color:var(--accent)}
+.prog-box{background:var(--panel);border:1px solid var(--line);padding:14px 16px;border-radius:14px;margin-bottom:14px}
+.prog-meta{display:flex;justify-content:space-between;font-size:13px;margin-bottom:8px}
+.track{width:100%;height:12px;background:#0f172a;border-radius:999px;overflow:hidden;border:1px solid var(--line)}
+.fill{height:100%}
+.panel{background:var(--panel);border:1px solid var(--line);padding:16px 18px;border-radius:14px;margin-bottom:14px}
+.panel h2{margin:0 0 12px;font-size:17px;border-bottom:1px solid #1e293b;padding-bottom:8px}
+.row-2,.row-3{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+input,select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#0f172a;color:var(--text);font-size:14px;margin-top:6px}
+label{font-size:12px;color:#cbd5e1;font-weight:600}
+.submit-btn{width:100%;margin-top:10px;padding:11px;border-radius:10px;border:none;background:var(--btn);color:#fff;font-weight:700;font-size:14px;cursor:pointer}
+.del{background:#dc2626;color:#fff;border:none;padding:6px 10px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer}
+.ans{background:#082f49;border:1px solid #0284c7;padding:12px;border-radius:10px;margin-top:10px;font-size:14px}
+.notice{background:#052e16;border:1px solid #16a34a;color:#bbf7d0;padding:10px 14px;border-radius:10px;margin-bottom:12px;font-size:13px}
+.err{{background:#450a0a;border:1px solid #dc2626;color:#fecaca;padding:12px 14px;border-radius:10px;margin-bottom:12px;font-size:13px}}
+.err{background:#450a0a;border:1px solid #dc2626;color:#fecaca;padding:12px 14px;border-radius:10px;margin-bottom:12px;font-size:13px}
+.alert-row{background:#0f172a;border:1px solid #334155;padding:10px 12px;border-radius:10px;margin-bottom:8px;font-size:13px}
+ul{margin:0;padding-right:20px}
+li{margin-bottom:6px;font-size:14px}
+.tbl-wrap{{overflow-x:auto}}
+.tbl-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:10px 8px;border-bottom:1px solid #1e293b;text-align:right}
+th{color:#cbd5e1;background:#0f172a;font-weight:700}
+.badge{padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700}
+.b-buy{background:#1e3a8a;color:#93c5fd}
+.b-out{background:#7c2d12;color:#fdba74}
+.b-in{background:#14532d;color:#86efac}
+.muted{color:var(--muted)}
+.print-header{display:none}
+@media print{
+  body{background:#fff;color:#000;padding:0}
+  .no-print,.actions,form,.prog-box{display:none !important}
+  .print-header{display:block;margin-bottom:14px;border-bottom:2px solid #000;padding-bottom:8px}
+  .wrap{max-width:100%}
+  .card,.panel,.top,.cat-card{background:#fff;color:#000;border:1px solid #ccc;box-shadow:none}
+  .card .val{color:#000}
+  th{background:#f1f5f9;color:#000}
+}
+"""
+
+
+def render_auth_page(owner_label: str, notice="", error=""):
+    notice_html = f'<div class="notice">{notice}</div>' if notice else ""
+    error_html = f'<div class="err">{error}</div>' if error else ""
+    return f"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="theme-color" content="#0b1120"/>
+<link rel="manifest" href="/manifest.json"/>
+<title>تسجيل الدخول — ZEKO WALLET AI</title>
+<style>{base_styles()}</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand">
+      <h1>ZEKO WALLET AI</h1>
+      <p>الخطوة 1 من 3: تسجيل الدخول أو المتابعة كزائر مستقل (يبدأ من 0.00)</p>
+      <span class="user-chip">{owner_label}</span>
+    </div>
+  </div>
+  {notice_html}
+  {error_html}
+  <div class="panel">
+    <h2>تسجيل الدخول بالبريد الإلكتروني</h2>
+    <p class="muted">أدخل إيميلك لحفظ راتبك وحدودك وعملياتك باسم حسابك والعودة إليها في أي وقت.</p>
+    <form method="POST" action="/login">
+      <label>البريد الإلكتروني</label>
+      <input type="email" name="email" placeholder="example@gmail.com" required/>
+      <button type="submit" class="submit-btn">دخول بالإيميل والانتقال للأصناف</button>
+    </form>
+  </div>
+  <div class="panel">
+    <h2>أو المتابعة كزائر مستقل</h2>
+    <p class="muted">ابدأ فوراً بصفحة مصفرة (0.00) خاصة بك دون تسجيل إيميل الآن، ويمكنك ربط إيميلك لاحقاً.</p>
+    <form method="POST" action="/continue-guest">
+      <button type="submit" class="btn btn-sec" style="width:100%;padding:11px;font-size:14px">دخول كزائر والانتقال للأصناف</button>
+    </form>
+  </div>
+</div>
+</body>
+</html>"""
+
+
+def render_categories_page(owner_id: str, owner_label: str, notice="", error=""):
+    conn = get_conn()
+    inc, m_limit, d_limit = get_settings(conn, owner_id)
+    rows = conn.execute(
+        "SELECT id, tx_type, amount, category, party, note, tx_date FROM transactions WHERE owner_id = ? ORDER BY id DESC",
+        (owner_id,),
+    ).fetchall()
+    conn.close()
+    _, _, _, _, outflow, today_outflow, _, remaining, _ = calc_totals(rows, inc)
+
+    notice_html = f'<div class="notice">{notice}</div>' if notice else ""
+    error_html = f'<div class="err">{error}</div>' if error else ""
+
+    cards_html = ""
+    for tx_type, cat_name, desc in CATEGORIES_LIST:
+        cards_html += f"""
+        <div class="cat-card">
+          <div>
+            <span class="tag">{tx_type}</span>
+            <h3>{cat_name}</h3>
+            <p>{desc}</p>
+          </div>
+          <form method="POST" action="/select-category" style="margin:0">
+            <input type="hidden" name="tx_type" value="{tx_type}"/>
+            <input type="hidden" name="category" value="{cat_name}"/>
+            <button type="submit" class="btn" style="width:100%">اختيار هذا الصنف</button>
+          </form>
+        </div>
+        """
+
+    return f"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="theme-color" content="#0b1120"/>
+<link rel="manifest" href="/manifest.json"/>
+<title>الأصناف — ZEKO WALLET AI</title>
+<style>{base_styles()}</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand">
+      <h1>ZEKO WALLET AI</h1>
+      <p>الخطوة 2 من 3: اختر الصنف أو القسم الذي تريد البدء به</p>
+      <span class="user-chip">{owner_label}</span>
+    </div>
+    <div class="actions">
+      <form method="POST" action="/enter-app" style="margin:0">
+        <button type="submit" class="btn">دخول المشروع الكامل</button>
+      </form>
+      <form method="POST" action="/logout" style="margin:0">
+        <button type="submit" class="btn btn-sec">تبديل الحساب / خروج</button>
+      </form>
+    </div>
+  </div>
+  {notice_html}
+  {error_html}
+  <div class="grid">
+    <div class="card"><div class="lbl">الدخل الشهري</div><div class="val">{inc:,.2f}</div></div>
+    <div class="card"><div class="lbl">المتبقي الحالي</div><div class="val">{remaining:,.2f}</div></div>
+    <div class="card"><div class="lbl">صرف اليوم / الحد اليومي</div><div class="val">{today_outflow:,.2f} / {d_limit:,.2f}</div></div>
+    <div class="card"><div class="lbl">إجمالي المصروفات</div><div class="val">{outflow:,.2f}</div></div>
+  </div>
+  <div class="panel">
+    <h2>الأصناف المتاحة</h2>
+    <div class="cat-grid">{cards_html}</div>
+  </div>
+</div>
+</body>
+</html>"""
+
+
+def render_app_page(
+    owner_id: str,
+    owner_label: str,
+    selected_tx_type="شراء",
+    selected_category="",
+    question="",
+    filter_type="الكل",
+    search_q="",
+    notice="",
+    error="",
+):
     conn = get_conn()
     inc, m_limit, d_limit = get_settings(conn, owner_id)
     all_rows = conn.execute(
@@ -323,60 +547,7 @@ def render_page(owner_id: str, owner_label: str, question="", filter_type="ال�
 <meta name="theme-color" content="#0b1120"/>
 <link rel="manifest" href="/manifest.json"/>
 <title>ZEKO WALLET AI</title>
-<style>
-:root{{--bg:#0b1120;--panel:#111827;--line:#334155;--text:#f8fafc;--muted:#94a3b8;--accent:#38bdf8;--btn:#0284c7}}
-*{{box-sizing:border-box}}
-body{{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px;line-height:1.5}}
-.wrap{{max-width:860px;margin:auto}}
-.top{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;background:linear-gradient(135deg,#0f172a,#172554);border:1px solid #1e3a8a;padding:18px 20px;border-radius:16px;margin-bottom:14px}}
-.brand h1{{margin:0;font-size:24px}}
-.brand p{{margin:4px 0 0;color:#cbd5e1;font-size:13px}}
-.user-chip{{display:inline-block;margin-top:8px;padding:4px 10px;border-radius:999px;background:#0f172a;border:1px solid #38bdf8;color:#7dd3fc;font-size:12px;font-weight:700}}
-.actions{{display:flex;flex-wrap:wrap;gap:8px}}
-.btn{{display:inline-block;text-decoration:none;background:var(--btn);color:#fff;padding:9px 14px;border-radius:10px;font-weight:700;font-size:13px;border:none;cursor:pointer}}
-.btn-sec{{background:#334155}}
-.btn-warn{{background:#b45309}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:14px}}
-.card{{background:var(--panel);border:1px solid var(--line);padding:14px;border-radius:14px}}
-.card .lbl{{color:var(--muted);font-size:12px}}
-.card .val{{font-size:20px;font-weight:800;margin-top:6px;color:var(--accent)}}
-.prog-box{{background:var(--panel);border:1px solid var(--line);padding:14px 16px;border-radius:14px;margin-bottom:14px}}
-.prog-meta{{display:flex;justify-content:space-between;font-size:13px;margin-bottom:8px}}
-.track{{width:100%;height:12px;background:#0f172a;border-radius:999px;overflow:hidden;border:1px solid var(--line)}}
-.fill{{height:100%;width:{bar_width:.1f}%;background:{bar_color}}}
-.panel{{background:var(--panel);border:1px solid var(--line);padding:16px 18px;border-radius:14px;margin-bottom:14px}}
-.panel h2{{margin:0 0 12px;font-size:17px;border-bottom:1px solid #1e293b;padding-bottom:8px}}
-.row-2,.row-3{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}}
-input,select{{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#0f172a;color:var(--text);font-size:14px;margin-top:6px}}
-label{{font-size:12px;color:#cbd5e1;font-weight:600}}
-.submit-btn{{width:100%;margin-top:10px;padding:11px;border-radius:10px;border:none;background:var(--btn);color:#fff;font-weight:700;font-size:14px;cursor:pointer}}
-.del{{background:#dc2626;color:#fff;border:none;padding:6px 10px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer}}
-.ans{{background:#082f49;border:1px solid #0284c7;padding:12px;border-radius:10px;margin-top:10px;font-size:14px}}
-.notice{{background:#052e16;border:1px solid #16a34a;color:#bbf7d0;padding:10px 14px;border-radius:10px;margin-bottom:12px;font-size:13px}}
-.err{{background:#450a0a;border:1px solid #dc2626;color:#fecaca;padding:12px 14px;border-radius:10px;margin-bottom:12px;font-size:13px}}
-.alert-row{{background:#0f172a;border:1px solid #334155;padding:10px 12px;border-radius:10px;margin-bottom:8px;font-size:13px}}
-ul{{margin:0;padding-right:20px}}
-li{{margin-bottom:6px;font-size:14px}}
-.tbl-wrap{{overflow-x:auto}}
-table{{width:100%;border-collapse:collapse;font-size:13px}}
-th,td{{padding:10px 8px;border-bottom:1px solid #1e293b;text-align:right}}
-th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
-.badge{{padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700}}
-.b-buy{{background:#1e3a8a;color:#93c5fd}}
-.b-out{{background:#7c2d12;color:#fdba74}}
-.b-in{{background:#14532d;color:#86efac}}
-.muted{{color:var(--muted)}}
-.print-header{{display:none}}
-@media print{{
-  body{{background:#fff;color:#000;padding:0}}
-  .no-print,.actions,form,.prog-box{{display:none !important}}
-  .print-header{{display:block;margin-bottom:14px;border-bottom:2px solid #000;padding-bottom:8px}}
-  .wrap{{max-width:100%}}
-  .card,.panel,.top{{background:#fff;color:#000;border:1px solid #ccc;box-shadow:none}}
-  .card .val{{color:#000}}
-  th{{background:#f1f5f9;color:#000}}
-}}
-</style>
+<style>{base_styles()}</style>
 </head>
 <body>
 <div class="wrap">
@@ -387,12 +558,15 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
   <div class="top">
     <div class="brand">
       <h1>ZEKO WALLET AI</h1>
-      <p>منصة متعددة المستخدمين: كل زائر يبدأ من جديد (0.00) وتُحفظ بياناته لوحده</p>
+      <p>الخطوة 3 من 3: لوحة المشروع الكاملة — بياناتك محفوظة لوحدك</p>
       <span class="user-chip">{owner_label}</span>
     </div>
     <div class="actions no-print">
+      <form method="POST" action="/go-categories" style="margin:0">
+        <button type="submit" class="btn">الأصناف</button>
+      </form>
       <form method="POST" action="/logout" style="margin:0">
-        <button type="submit" class="btn btn-sec">خروج / حساب جديد</button>
+        <button type="submit" class="btn btn-sec">خروج</button>
       </form>
       <form method="POST" action="/reset-session" style="margin:0">
         <button type="submit" class="btn btn-warn">بدء من جديد (0.00)</button>
@@ -404,20 +578,6 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
   {notice_html}
   {error_html}
   {over_alert_html}
-  <div class="panel no-print">
-    <h2>الدخول بالإيميل أو حفظ بياناتك تحت حسابك</h2>
-    <form method="POST" action="/login">
-      <div class="row-2">
-        <div>
-          <label>البريد الإلكتروني (للدخول أو ربط بياناتك الحالية به)</label>
-          <input type="email" name="email" placeholder="example@gmail.com" required/>
-        </div>
-        <div style="display:flex;align-items:flex-end">
-          <button type="submit" class="submit-btn">دخول / حفظ تحت الإيميل</button>
-        </div>
-      </div>
-    </form>
-  </div>
   <div class="grid">
     <div class="card"><div class="lbl">الدخل / الراتب الشهري</div><div class="val">{inc:,.2f}</div></div>
     <div class="card"><div class="lbl">المتبقي الحالي</div><div class="val">{remaining:,.2f}</div></div>
@@ -429,7 +589,7 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
       <span>نسبة استهلاك الدخل: <b>{spent_pct:.1f}%</b></span>
       <span>المصروف: <b>{outflow:,.2f}</b> / الدخل: <b>{inc:,.2f}</b></span>
     </div>
-    <div class="track"><div class="fill"></div></div>
+    <div class="track"><div class="fill" style="width:{bar_width:.1f}%;background:{bar_color}"></div></div>
   </div>
   <div class="panel no-print">
     <h2>إعدادات الدخل الشهري والحد اليومي</h2>
@@ -477,9 +637,9 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
         <div>
           <label>نوع العملية</label>
           <select name="tx_type">
-            <option value="شراء">شراء</option>
-            <option value="تحويل صادر">تحويل صادر</option>
-            <option value="تحويل وارد">تحويل وارد</option>
+            <option value="شراء" {"selected" if selected_tx_type == "شراء" else ""}>شراء</option>
+            <option value="تحويل صادر" {"selected" if selected_tx_type == "تحويل صادر" else ""}>تحويل صادر</option>
+            <option value="تحويل وارد" {"selected" if selected_tx_type == "تحويل وارد" else ""}>تحويل وارد</option>
           </select>
         </div>
         <div>
@@ -493,8 +653,8 @@ th{{color:#cbd5e1;background:#0f172a;font-weight:700}}
           <input name="party" placeholder="مثال: متجر، قهوة، أو اسم الشخص"/>
         </div>
         <div>
-          <label>الفئة (اختياري)</label>
-          <input name="category" placeholder="اتركها فارغة للتصنيف الذكي"/>
+          <label>الفئة</label>
+          <input name="category" value="{selected_category}" placeholder="اتركها فارغة للتصنيف الذكي"/>
         </div>
       </div>
       <div class="row-2">
@@ -582,7 +742,8 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
 
         conn = get_conn()
-        owner_id = resolve_owner(conn, sid)
+        state = get_session_state(conn, sid)
+        owner_id = state["owner_id"]
         owner_label = get_owner_label(conn, owner_id)
 
         if path_only == "/manifest.json":
@@ -627,15 +788,27 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         conn.close()
-        html = render_page(
-            owner_id,
-            owner_label,
-            qs.get("q", [""])[0],
-            qs.get("type", ["الكل"])[0],
-            qs.get("s", [""])[0],
-            qs.get("notice", [""])[0],
-            qs.get("error", [""])[0],
-        ).encode("utf-8")
+        notice_val = qs.get("notice", [""])[0]
+        error_val = qs.get("error", [""])[0]
+
+        if not state["logged_in"] and state["stage"] == "auth":
+            html_str = render_auth_page(owner_label, notice_val, error_val)
+        elif state["stage"] == "categories":
+            html_str = render_categories_page(owner_id, owner_label, notice_val, error_val)
+        else:
+            html_str = render_app_page(
+                owner_id,
+                owner_label,
+                state["selected_tx_type"],
+                state["selected_category"],
+                qs.get("q", [""])[0],
+                qs.get("type", ["الكل"])[0],
+                qs.get("s", [""])[0],
+                notice_val,
+                error_val,
+            )
+
+        html = html_str.encode("utf-8")
         self.send_response(200)
         if is_new:
             self.send_header("Set-Cookie", self.make_cookie_header(sid))
@@ -649,7 +822,8 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         data = parse_qs(self.rfile.read(length).decode("utf-8"))
         conn = get_conn()
-        owner_id = resolve_owner(conn, sid)
+        state = get_session_state(conn, sid)
+        owner_id = state["owner_id"]
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         redirect_url = "/"
         set_cookie_sid = sid
@@ -666,7 +840,6 @@ class Handler(BaseHTTPRequestHandler):
                 ).fetchone()
                 ensure_owner(conn, target_owner_id, email_addr)
 
-                # إذا كان المستخدم زائراً ولديه بيانات ولم يكن للإيميل سجل سابق، ننقل بياناته إلى حساب الإيميل
                 if not existing_user and owner_id.startswith("guest:"):
                     conn.execute(
                         "UPDATE transactions SET owner_id = ? WHERE owner_id = ?",
@@ -690,21 +863,52 @@ class Handler(BaseHTTPRequestHandler):
                             (old_set[0], old_set[1], old_set[2], target_owner_id),
                         )
 
-                new_sid = uuid.uuid4().hex
                 conn.execute(
-                    "INSERT OR REPLACE INTO sessions (sid, owner_id, created_at) VALUES (?, ?, ?)",
-                    (new_sid, target_owner_id, now_str),
+                    """
+                    UPDATE sessions
+                    SET owner_id = ?, logged_in = 1, stage = 'categories', created_at = ?
+                    WHERE sid = ?
+                    """,
+                    (target_owner_id, now_str, sid),
                 )
                 conn.commit()
-                set_cookie_sid = new_sid
-                redirect_url = "/?notice=" + quote(f"تم الدخول بحساب {email_addr}")
+                redirect_url = "/?notice=" + quote(f"تم الدخول بحساب {email_addr} — اختر الصنف")
+
+        elif self.path == "/continue-guest":
+            conn.execute(
+                "UPDATE sessions SET logged_in = 1, stage = 'categories' WHERE sid = ?",
+                (sid,),
+            )
+            conn.commit()
+            redirect_url = "/?notice=" + quote("تم الدخول كزائر مستقل — اختر الصنف")
+
+        elif self.path == "/select-category":
+            tx_type = data.get("tx_type", ["شراء"])[0]
+            category = data.get("category", [""])[0]
+            conn.execute(
+                "UPDATE sessions SET stage = 'app', selected_tx_type = ?, selected_category = ? WHERE sid = ?",
+                (tx_type, category, sid),
+            )
+            conn.commit()
+            redirect_url = "/?notice=" + quote(f"تم اختيار الصنف: {category}")
+
+        elif self.path == "/enter-app":
+            conn.execute("UPDATE sessions SET stage = 'app' WHERE sid = ?", (sid,))
+            conn.commit()
+
+        elif self.path == "/go-categories":
+            conn.execute("UPDATE sessions SET stage = 'categories' WHERE sid = ?", (sid,))
+            conn.commit()
 
         elif self.path == "/logout":
             new_sid = uuid.uuid4().hex
             new_guest_id = f"guest:{new_sid}"
             ensure_owner(conn, new_guest_id)
             conn.execute(
-                "INSERT OR REPLACE INTO sessions (sid, owner_id, created_at) VALUES (?, ?, ?)",
+                """
+                INSERT OR REPLACE INTO sessions (sid, owner_id, logged_in, stage, selected_tx_type, selected_category, created_at)
+                VALUES (?, ?, 0, 'auth', 'شراء', '', ?)
+                """,
                 (new_sid, new_guest_id, now_str),
             )
             conn.commit()
